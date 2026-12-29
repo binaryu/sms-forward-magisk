@@ -28,7 +28,7 @@ fi
 RUNNING=false
 if [ -f "$PID_FILE" ]; then
   PID=$(cat "$PID_FILE" 2>/dev/null)
-  if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+  if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && grep -q "sms-tg-forwarder" "/proc/$PID/cmdline" 2>/dev/null; then
     RUNNING=true
     echo "[状态] 守护进程运行中 (PID: $PID)"
   fi
@@ -43,17 +43,36 @@ fi
 echo "------------------------------------------"
 echo "[配置] 文件路径: $CONFIG_FILE"
 if [ -f "$CONFIG_FILE" ]; then
-  eval "$(tr -d '\r' < "$CONFIG_FILE" | grep -v '^[[:space:]]*#' | grep -E '^(BARK_KEY|WECHAT_WEBHOOK|WX_WEBHOOK|APPRISE_URL|WEBHOOK_URL|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|ENABLE_CALL_FORWARD|PROXY_URL)=')"
-  [ -n "$BARK_KEY" ] && echo "  - Bark 推送: 已配置 (Key: ${BARK_KEY:0:4}***)" || echo "  - Bark 推送: 未配置"
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    _line=$(printf '%s' "$_line" | tr -d '\r')
+    _trimmed=$(printf '%s' "$_line" | sed 's/^[[:space:]]*//')
+    case "$_trimmed" in ''|'#'*) continue ;; esac
+    case "$_trimmed" in
+      *=*)
+        _key=$(printf '%s' "${_trimmed%%=*}" | sed 's/[[:space:]]*$//')
+        _val=$(printf '%s' "${_trimmed#*=}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$_val" in
+          \"*\") _val="${_val#\"}"; _val="${_val%\"}" ;;
+          \'*\') _val="${_val#\'}"; _val="${_val%\'}" ;;
+        esac
+        case "$_key" in
+          BARK_KEY|WECHAT_WEBHOOK|WX_WEBHOOK|APPRISE_URL|WEBHOOK_URL|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|ENABLE_CALL_FORWARD|PROXY_URL|MAX_AGE_MINUTES|BATCH_THRESHOLD|SEND_INTERVAL_MS)
+            export "$_key=$_val" ;;
+        esac
+        ;;
+    esac
+  done < "$CONFIG_FILE"
+  [ -n "$BARK_KEY" ] && echo "  - Bark 推送: 已配置" || echo "  - Bark 推送: 未配置"
   [ -n "$WECHAT_WEBHOOK" ] || [ -n "$WX_WEBHOOK" ] && echo "  - 企业微信机器人: 已配置" || echo "  - 企业微信机器人: 未配置"
   [ -n "$APPRISE_URL" ] && echo "  - Apprise API: 已配置" || echo "  - Apprise API: 未配置"
   [ -n "$WEBHOOK_URL" ] && echo "  - 通用 Webhook: 已配置" || echo "  - 通用 Webhook: 未配置"
   if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-    echo "  - Telegram Bot: 已配置 (Chat ID: $TELEGRAM_CHAT_ID)"
+    echo "  - Telegram Bot: 已配置"
   else
     echo "  - Telegram Bot: 未配置"
   fi
   [ "$ENABLE_CALL_FORWARD" != "false" ] && echo "  - 未接来电监听: 已启用" || echo "  - 未接来电监听: 已禁用"
+  echo "  - 防积压/限流: MAX_AGE=${MAX_AGE_MINUTES:-30}分钟, BATCH=${BATCH_THRESHOLD:-3}条合并, 间隔=${SEND_INTERVAL_MS:-1200}ms"
   [ -n "$PROXY_URL" ] && echo "  - 代理服务: $PROXY_URL"
 else
   echo "  ! 配置文件不存在"
@@ -61,6 +80,7 @@ fi
 
 # 4. 游标状态 (对齐统一)
 echo "------------------------------------------"
+[ -f "$DATA_DIR/state.json" ] && echo "[状态文件] $(cat "$DATA_DIR/state.json" 2>/dev/null)"
 MSG_ID=""
 [ -f "$DATA_DIR/last_msg.txt" ] && MSG_ID=$(cat "$DATA_DIR/last_msg.txt" 2>/dev/null)
 [ -z "$MSG_ID" ] && [ -f "$DATA_DIR/last_id.txt" ] && MSG_ID=$(cat "$DATA_DIR/last_id.txt" 2>/dev/null)

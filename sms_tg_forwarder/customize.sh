@@ -51,6 +51,7 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755
 [ -f "$MODPATH/action.sh" ] && set_perm "$MODPATH/action.sh" 0 0 0755
 
 # 每次重新刷入时重置游标，强制对齐最新短信与未接来电，绝不回放旧消息
+rm -f /data/adb/sms_tg_forwarder/state.json 2>/dev/null
 rm -f /data/adb/sms_tg_forwarder/last_msg.txt /data/adb/sms_tg_forwarder/last_call.txt 2>/dev/null
 rm -f /data/adb/sms_tg_forwarder/last_id.txt /data/adb/sms_tg_forwarder/last_call_id.txt 2>/dev/null
 rm -f /data/adb/sms_tg_forwarder/test /data/adb/sms_tg_forwarder/test_call 2>/dev/null

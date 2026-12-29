@@ -38,9 +38,76 @@ const (
 	defaultDBPath3         = "/data/user_de/0/com.android.providers.telephony/databases/mmssms.db"
 	defaultLastMsgPath     = "./last_msg.txt"
 	defaultLastCallPath    = "./last_call.txt"
+	defaultStatePath       = "./state.json"
+	defaultMaxAgeMinutes   = 30
+	defaultBatchThreshold  = 3
+	defaultSendIntervalMs  = 1200
 	defaultCACertDir       = "/system/etc/security/cacerts"
 	debounceDelay          = 800 * time.Millisecond
 )
+
+type forwarderState struct {
+	SMSID  int64 `json:"sms_id"`
+	SMSTs  int64 `json:"sms_ts"`
+	CallID int64 `json:"call_id"`
+	CallTs int64 `json:"call_ts"`
+}
+
+type retryAfterError struct {
+	Delay time.Duration
+	Err   error
+}
+
+func (e *retryAfterError) Error() string { return e.Err.Error() }
+func (e *retryAfterError) Unwrap() error { return e.Err }
+
+func parseHTTPStatusError(name string, resp *http.Response) error {
+	responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	baseErr := fmt.Errorf("%s returned %s: %s", name, resp.Status, strings.TrimSpace(string(responseBody)))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		delay := 5 * time.Second
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				delay = time.Duration(secs) * time.Second
+			} else if t, err := http.ParseTime(ra); err == nil {
+				if d := time.Until(t); d > 0 {
+					delay = d
+				}
+			}
+		}
+		if delay > 60*time.Second {
+			delay = 60 * time.Second
+		}
+		return &retryAfterError{Delay: delay, Err: baseErr}
+	}
+	return baseErr
+}
+
+func loadState(path string) forwarderState {
+	var st forwarderState
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return st
+	}
+	_ = json.Unmarshal(data, &st)
+	return st
+}
+
+func saveState(path string, st forwarderState) error {
+	if path == "" {
+		return nil
+	}
+	tmp := path + ".tmp"
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
 
 type config struct {
 	DBPath           string
@@ -79,6 +146,12 @@ type config struct {
 	CallForwardTypes  string
 	LastCallPath      string
 
+	// 防积压与 429 限流保护
+	StateFile      string
+	MaxAge         time.Duration
+	BatchThreshold int
+	SendInterval   time.Duration
+
 	CACertFile  string
 	CACertDir   string
 	TLSInsecure bool
@@ -89,6 +162,7 @@ type smsRecord struct {
 	Address string
 	Body    string
 	Type    string    // "sms" (默认) 或 "call"
+	SimInfo string    // 例如: "卡1 (15374773057)" 或 "卡2"
 	Time    time.Time // 事件时间
 }
 
@@ -124,10 +198,14 @@ func (s *telegramSender) SendSMS(ctx context.Context, record smsRecord) error {
 	timeStr := msgTime.Format("2006-01-02 15:04:05")
 
 	var text string
+	simLine := ""
+	if record.SimInfo != "" {
+		simLine = fmt.Sprintf("\n卡槽: %s", record.SimInfo)
+	}
 	if record.Type == "call" {
-		text = fmt.Sprintf("📞 【未接来电】\n号码: %s\n时间: %s\n详情: %s", record.Address, timeStr, record.Body)
+		text = fmt.Sprintf("📞 【未接来电】\n号码: %s%s\n时间: %s\n详情: %s", record.Address, simLine, timeStr, record.Body)
 	} else {
-		text = fmt.Sprintf("📩 【收到短信】\n发信人: %s\n时间: %s\n内容: %s", record.Address, timeStr, record.Body)
+		text = fmt.Sprintf("📩 【收到短信】\n发信人: %s%s\n时间: %s\n内容: %s", record.Address, simLine, timeStr, record.Body)
 	}
 
 	payload := map[string]string{
@@ -153,8 +231,7 @@ func (s *telegramSender) SendSMS(ctx context.Context, record smsRecord) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("telegram returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return parseHTTPStatusError("telegram", resp)
 	}
 
 	return nil
@@ -190,10 +267,16 @@ func (s *barkSender) SendSMS(ctx context.Context, record smsRecord) error {
 	if record.Type == "call" {
 		title = fmt.Sprintf("📞 未接来电: %s", record.Address)
 		body = fmt.Sprintf("[%s] %s", timeStr, record.Body)
+		if record.SimInfo != "" {
+			body = fmt.Sprintf("[%s] [%s] %s", record.SimInfo, timeStr, record.Body)
+		}
 		group = "未接来电"
 	} else {
 		title = fmt.Sprintf("📩 短信来自: %s", record.Address)
 		body = record.Body
+		if record.SimInfo != "" {
+			body = fmt.Sprintf("[%s]\n%s", record.SimInfo, record.Body)
+		}
 		group = s.group
 		if group == "" {
 			group = "短信转发"
@@ -229,8 +312,7 @@ func (s *barkSender) SendSMS(ctx context.Context, record smsRecord) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("bark returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return parseHTTPStatusError("bark", resp)
 	}
 
 	return nil
@@ -249,10 +331,14 @@ func (s *wechatSender) SendSMS(ctx context.Context, record smsRecord) error {
 	timeStr := msgTime.Format("2006-01-02 15:04:05")
 
 	var content string
+	simLine := ""
+	if record.SimInfo != "" {
+		simLine = fmt.Sprintf("\n接收卡槽：%s", record.SimInfo)
+	}
 	if record.Type == "call" {
-		content = fmt.Sprintf("【未接来电通知】\n来电号码：%s\n来电时间：%s\n详情说明：%s", record.Address, timeStr, record.Body)
+		content = fmt.Sprintf("【未接来电通知】\n来电号码：%s%s\n来电时间：%s\n详情说明：%s", record.Address, simLine, timeStr, record.Body)
 	} else {
-		content = fmt.Sprintf("【收到短信通知】\n发信号码：%s\n收信时间：%s\n短信内容：\n%s", record.Address, timeStr, record.Body)
+		content = fmt.Sprintf("【收到短信通知】\n发信号码：%s%s\n收信时间：%s\n短信内容：\n%s", record.Address, simLine, timeStr, record.Body)
 	}
 
 	payload := map[string]any{
@@ -280,8 +366,7 @@ func (s *wechatSender) SendSMS(ctx context.Context, record smsRecord) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("wechat returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return parseHTTPStatusError("wechat", resp)
 	}
 
 	var result struct {
@@ -323,6 +408,10 @@ func (s *appriseSender) SendSMS(ctx context.Context, record smsRecord) error {
 	timeStr := msgTime.Format("2006-01-02 15:04:05")
 
 	var title, body string
+	simLine := ""
+	if record.SimInfo != "" {
+		simLine = fmt.Sprintf("\n卡槽: %s", record.SimInfo)
+	}
 	if record.Type == "call" {
 		// 严谨处理通话标题：绝不出现“短信”字眼
 		if s.title == "" || strings.Contains(s.title, "短信") {
@@ -331,8 +420,9 @@ func (s *appriseSender) SendSMS(ctx context.Context, record smsRecord) error {
 			title = strings.ReplaceAll(s.title, "{{from}}", record.Address)
 			title = strings.ReplaceAll(title, "{{FROM}}", record.Address)
 			title = strings.ReplaceAll(title, "{{type}}", "未接来电")
+			title = strings.ReplaceAll(title, "{{sim}}", record.SimInfo)
 		}
-		body = fmt.Sprintf("【未接来电】\n来电号码: %s\n来电时间: %s\n详情说明: %s", record.Address, timeStr, record.Body)
+		body = fmt.Sprintf("【未接来电】\n来电号码: %s%s\n来电时间: %s\n详情说明: %s", record.Address, simLine, timeStr, record.Body)
 	} else {
 		if s.title == "" {
 			title = fmt.Sprintf("📩 收到来自 %s 的短信", record.Address)
@@ -340,8 +430,9 @@ func (s *appriseSender) SendSMS(ctx context.Context, record smsRecord) error {
 			title = strings.ReplaceAll(s.title, "{{from}}", record.Address)
 			title = strings.ReplaceAll(title, "{{FROM}}", record.Address)
 			title = strings.ReplaceAll(title, "{{type}}", "短信")
+			title = strings.ReplaceAll(title, "{{sim}}", record.SimInfo)
 		}
-		body = fmt.Sprintf("【收到短信】\n发信人: %s\n收信时间: %s\n短信内容: %s", record.Address, timeStr, record.Body)
+		body = fmt.Sprintf("【收到短信】\n发信人: %s%s\n收信时间: %s\n短信内容: %s", record.Address, simLine, timeStr, record.Body)
 	}
 
 	payload := apprisePayload{
@@ -370,8 +461,7 @@ func (s *appriseSender) SendSMS(ctx context.Context, record smsRecord) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("apprise returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return parseHTTPStatusError("apprise", resp)
 	}
 
 	return nil
@@ -417,6 +507,7 @@ func (s *webhookSender) SendSMS(ctx context.Context, record smsRecord) error {
 	reqURL = strings.ReplaceAll(reqURL, "[msg]", url.QueryEscape(record.Body))
 	reqURL = strings.ReplaceAll(reqURL, "{{timestamp}}", timestampMs)
 	reqURL = strings.ReplaceAll(reqURL, "{{time}}", url.QueryEscape(timeStr))
+	reqURL = strings.ReplaceAll(reqURL, "{{sim}}", url.QueryEscape(record.SimInfo))
 
 	headerMap := parseHeaders(s.headers)
 
@@ -429,6 +520,7 @@ func (s *webhookSender) SendSMS(ctx context.Context, record smsRecord) error {
 				"type":      typeVal,
 				"from":      record.Address,
 				"content":   record.Body,
+				"sim":       record.SimInfo,
 				"time":      timeStr,
 				"timestamp": msgTime.UnixMilli(),
 			}
@@ -467,6 +559,11 @@ func (s *webhookSender) SendSMS(ctx context.Context, record smsRecord) error {
 		bodyStr = strings.ReplaceAll(bodyStr, "[msg]", bodyVal)
 		bodyStr = strings.ReplaceAll(bodyStr, "{{timestamp}}", timestampMs)
 		bodyStr = strings.ReplaceAll(bodyStr, "{{time}}", timeStr)
+		simVal := record.SimInfo
+		if isJSON {
+			simVal = jsonEscape(simVal)
+		}
+		bodyStr = strings.ReplaceAll(bodyStr, "{{sim}}", simVal)
 
 		bodyReader = strings.NewReader(bodyStr)
 
@@ -497,8 +594,7 @@ func (s *webhookSender) SendSMS(ctx context.Context, record smsRecord) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("webhook returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return parseHTTPStatusError("webhook", resp)
 	}
 
 	return nil
@@ -824,6 +920,130 @@ func findActiveCallDatabase(explicitPath string) (string, int64, error) {
 	return "", 0, errors.New("call database not found")
 }
 
+// SIM 卡槽映射（订阅 ID sub_id -> "卡1 (15374773057)"）
+var simCache = make(map[int64]string)
+
+func formatSIMLabel(slot int, number, displayName, carrier string) string {
+	label := ""
+	if slot >= 0 {
+		label = fmt.Sprintf("卡%d", slot+1)
+	}
+	detail := strings.TrimSpace(number)
+	if strings.HasPrefix(detail, "+86") {
+		detail = strings.TrimPrefix(detail, "+86")
+	}
+	if detail == "" {
+		detail = strings.TrimSpace(displayName)
+	}
+	if detail == "" {
+		detail = strings.TrimSpace(carrier)
+	}
+	if label != "" && detail != "" {
+		return fmt.Sprintf("%s (%s)", label, detail)
+	}
+	if label != "" {
+		return label
+	}
+	return detail
+}
+
+func loadSIMMapFromDB(path string) map[int64]string {
+	res := make(map[int64]string)
+	db, err := openSQLiteDB(path)
+	if err != nil {
+		return res
+	}
+	defer db.Close()
+	rows, err := db.Query("SELECT _id, COALESCE(sim_id, -1), COALESCE(number, ''), COALESCE(display_name, ''), COALESCE(carrier_name, '') FROM siminfo")
+	if err != nil {
+		return res
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var subID int64
+		var slot int
+		var number, displayName, carrier string
+		if err := rows.Scan(&subID, &slot, &number, &displayName, &carrier); err == nil {
+			if lbl := formatSIMLabel(slot, number, displayName, carrier); lbl != "" {
+				res[subID] = lbl
+			}
+		}
+	}
+	return res
+}
+
+func refreshSIMCache() {
+	candidates := []string{
+		"/data/user_de/0/com.android.providers.telephony/databases/telephony.db",
+		"/data/data/com.android.providers.telephony/databases/telephony.db",
+		"/data/user/0/com.android.providers.telephony/databases/telephony.db",
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		if m := loadSIMMapFromDB(p); len(m) > 0 {
+			simCache = m
+			return
+		}
+	}
+}
+
+func resolveSIMInfo(subID int64, phoneAcctAddr string) string {
+	if subID > 0 {
+		if lbl, ok := simCache[subID]; ok {
+			return lbl
+		}
+		refreshSIMCache()
+		if lbl, ok := simCache[subID]; ok {
+			return lbl
+		}
+	}
+	addr := strings.TrimSpace(phoneAcctAddr)
+	if strings.HasPrefix(addr, "+86") {
+		addr = strings.TrimPrefix(addr, "+86")
+	}
+	if addr != "" {
+		return addr
+	}
+	if subID > 0 {
+		return fmt.Sprintf("SIM(%d)", subID)
+	}
+	return ""
+}
+
+func tableColumns(ctx context.Context, db *sql.DB, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var cname, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &cname, &ctype, &notnull, &dflt, &pk); err == nil {
+			cols[cname] = true
+		}
+	}
+	return cols
+}
+
+func smsSubIDExpr(cols map[string]bool) string {
+	switch {
+	case cols["sub_id"] && cols["sim_id"]:
+		return "COALESCE(NULLIF(sub_id, -1), NULLIF(sim_id, -1), -1)"
+	case cols["sub_id"]:
+		return "COALESCE(sub_id, -1)"
+	case cols["sim_id"]:
+		return "COALESCE(sim_id, -1)"
+	default:
+		return "-1"
+	}
+}
+
 func initTimezone() {
 	tz := os.Getenv("TZ")
 	if tz == "" {
@@ -838,11 +1058,19 @@ func initTimezone() {
 var sentHashes = make(map[string]bool)
 var sentQueue []string
 
-func isDuplicate(address, body string) bool {
+func hashRecord(address, body string) string {
 	sum := md5.Sum([]byte(address + "::" + body))
-	h := hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:])
+}
+
+func hasSent(address, body string) bool {
+	return sentHashes[hashRecord(address, body)]
+}
+
+func markSent(address, body string) {
+	h := hashRecord(address, body)
 	if sentHashes[h] {
-		return true
+		return
 	}
 	sentHashes[h] = true
 	sentQueue = append(sentQueue, h)
@@ -851,7 +1079,76 @@ func isDuplicate(address, body string) bool {
 		sentQueue = sentQueue[1:]
 		delete(sentHashes, oldest)
 	}
-	return false
+}
+
+func sendWithRetry(ctx context.Context, sender Sender, record smsRecord, maxAttempts int) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := sender.SendSMS(ctx, record); err != nil {
+			lastErr = err
+			if attempt < maxAttempts {
+				delay := time.Duration(attempt) * 2 * time.Second
+				var raErr *retryAfterError
+				if errors.As(err, &raErr) && raErr.Delay > 0 {
+					delay = raErr.Delay
+					log.Printf("[RATE LIMIT 429] Waiting %s (Retry-After) before retry %d/%d", delay, attempt+1, maxAttempts)
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
+				}
+			}
+			continue
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\r", "")
+	s = strings.ReplaceAll(s, "\n", " ")
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func buildBatchRecord(kind string, items []smsRecord) smsRecord {
+	var b strings.Builder
+	title := fmt.Sprintf("汇总 %d 条", len(items))
+	if kind == "call" {
+		fmt.Fprintf(&b, "共 %d 条未接/拒接来电：\n", len(items))
+	} else {
+		fmt.Fprintf(&b, "共 %d 条新短信：\n", len(items))
+	}
+	const maxTotalRunes = 3200
+	shown := 0
+	for _, it := range items {
+		simTag := ""
+		if it.SimInfo != "" {
+			simTag = "[" + it.SimInfo + "] "
+		}
+		line := fmt.Sprintf("[%s] %s%s: %s\n", it.Time.Format("01-02 15:04"), simTag, it.Address, truncateRunes(it.Body, 120))
+		if len([]rune(b.String()))+len([]rune(line)) > maxTotalRunes {
+			fmt.Fprintf(&b, "…其余 %d 条已折叠", len(items)-shown)
+			break
+		}
+		b.WriteString(line)
+		shown++
+	}
+	return smsRecord{
+		ID:      items[len(items)-1].ID,
+		Address: title,
+		Body:    strings.TrimSpace(b.String()),
+		Type:    kind,
+		Time:    items[len(items)-1].Time,
+	}
 }
 
 func parseAllowedCallTypes(s string) []int {
@@ -902,6 +1199,10 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 	}
 
 	setupAndroidDNS(cfg.DNSServer)
+	refreshSIMCache()
+	if len(simCache) > 0 {
+		log.Printf("[INIT] Loaded %d SIM slot mappings from telephony.db", len(simCache))
+	}
 
 	sender, err := newSenders(cfg)
 	if err != nil {
@@ -928,6 +1229,11 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 	var canonicalCallDBPath string
 	var callAllowedTypes []int
 
+	var state forwarderState
+	if cfg.StateFile != "" {
+		state = loadState(cfg.StateFile)
+	}
+
 	if cfg.EnableCallForward {
 		callAllowedTypes = parseAllowedCallTypes(cfg.CallForwardTypes)
 		realCallDBPath, callCount, err := findActiveCallDatabase(cfg.CallDBPath)
@@ -938,7 +1244,15 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 			if err == nil {
 				callDB = cDB
 				defer callDB.Close()
-				lastCallID, err = loadOrInitializeLastCallID(ctx, callDB, cfg.LastCallPath)
+				if state.CallID > 0 {
+					lastCallID = state.CallID
+				} else {
+					lastCallID, err = loadOrInitializeLastCallID(ctx, callDB, cfg.LastCallPath)
+					if err == nil {
+						state.CallID = lastCallID
+						_ = saveState(cfg.StateFile, state)
+					}
+				}
 				if err == nil {
 					log.Printf("[INIT] Starting Calls from last processed _id=%d (previous calls will not be resent)", lastCallID)
 					if abs, err := filepath.Abs(cfg.CallDBPath); err == nil {
@@ -963,8 +1277,10 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 	if testMode {
 		log.Printf("[TEST] Querying latest SMS to test forwarding...")
 		var testRecord smsRecord
-		smsQuery := "SELECT _id, address, body FROM sms ORDER BY _id DESC LIMIT 1"
-		scanErr := smsDB.QueryRowContext(ctx, smsQuery).Scan(&testRecord.ID, &testRecord.Address, &testRecord.Body)
+		var subID int64
+		smsCols := tableColumns(ctx, smsDB, "sms")
+		smsQuery := fmt.Sprintf("SELECT _id, address, body, %s FROM sms ORDER BY _id DESC LIMIT 1", smsSubIDExpr(smsCols))
+		scanErr := smsDB.QueryRowContext(ctx, smsQuery).Scan(&testRecord.ID, &testRecord.Address, &testRecord.Body, &subID)
 		if scanErr != nil {
 			log.Printf("[TEST] No SMS found in database, sending simulated test message...")
 			testRecord = smsRecord{
@@ -976,6 +1292,7 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 			}
 		} else {
 			testRecord.Type = "sms"
+			testRecord.SimInfo = resolveSIMInfo(subID, "")
 			testRecord.Time = time.Now()
 		}
 		log.Printf("[TEST] Sending SMS (_id=%d from %s): %s", testRecord.ID, testRecord.Address, testRecord.Body)
@@ -1004,11 +1321,18 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 		return nil
 	}
 
-	lastID, err := loadOrInitializeLastID(ctx, smsDB, cfg.LastMsgPath)
-	if err != nil {
-		return err
+	var lastID int64
+	if state.SMSID > 0 {
+		lastID = state.SMSID
+	} else {
+		lastID, err = loadOrInitializeLastID(ctx, smsDB, cfg.LastMsgPath)
+		if err != nil {
+			return err
+		}
+		state.SMSID = lastID
+		_ = saveState(cfg.StateFile, state)
 	}
-	log.Printf("[INIT] Starting SMS from last processed _id=%d (previous SMS will not be resent, waiting for new SMS)", lastID)
+	log.Printf("[INIT] Starting SMS from last processed _id=%d (max_age=%s, batch_threshold=%d, send_interval=%s)", lastID, cfg.MaxAge, cfg.BatchThreshold, cfg.SendInterval)
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -1057,29 +1381,51 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 	testCallTriggerPath := "/data/adb/sms_tg_forwarder/test_call"
 	_ = os.Remove(testTriggerPath)
 	_ = os.Remove(testCallTriggerPath)
+	triggerDir := filepath.Dir(testTriggerPath)
+	if err := addWatchIfExists(watcher, watched, triggerDir); err != nil {
+		log.Printf("[WARN] Failed to watch trigger directory %s: %v", triggerDir, err)
+	}
 
 	hupChan := make(chan os.Signal, 1)
 	signal.Notify(hupChan, syscall.SIGHUP)
 
 	processSMS := func() {
-		nextLastID, err := processNewMessages(ctx, smsDB, sender, cfg.LastMsgPath, lastID)
+		nextLastID, maxTs, err := processNewMessagesWithOpts(ctx, smsDB, sender, cfg.LastMsgPath, lastID, state.SMSTs, forwardOpts{
+			MaxAge:         cfg.MaxAge,
+			BatchThreshold: cfg.BatchThreshold,
+			SendInterval:   cfg.SendInterval,
+		})
 		if err != nil {
 			log.Printf("[ERROR] Process new SMS: %v", err)
 			return
 		}
-		lastID = nextLastID
+		if nextLastID != lastID || maxTs != state.SMSTs {
+			lastID = nextLastID
+			state.SMSID = lastID
+			state.SMSTs = maxTs
+			_ = saveState(cfg.StateFile, state)
+		}
 	}
 
 	processCall := func() {
 		if callDB == nil {
 			return
 		}
-		nextLastCallID, err := processNewCalls(ctx, callDB, sender, cfg.LastCallPath, lastCallID, callAllowedTypes)
+		nextLastCallID, maxTs, err := processNewCallsWithOpts(ctx, callDB, sender, cfg.LastCallPath, lastCallID, state.CallTs, callAllowedTypes, forwardOpts{
+			MaxAge:         cfg.MaxAge,
+			BatchThreshold: cfg.BatchThreshold,
+			SendInterval:   cfg.SendInterval,
+		})
 		if err != nil {
 			log.Printf("[ERROR] Process new calls: %v", err)
 			return
 		}
-		lastCallID = nextLastCallID
+		if nextLastCallID != lastCallID || maxTs != state.CallTs {
+			lastCallID = nextLastCallID
+			state.CallID = lastCallID
+			state.CallTs = maxTs
+			_ = saveState(cfg.StateFile, state)
+		}
 	}
 
 	smsDebounce := time.NewTimer(time.Hour)
@@ -1138,40 +1484,57 @@ func run(ctx context.Context, configPath string, testMode bool) error {
 			}
 
 			// 测试触发判断 (短信)
-			if _, err := os.Stat(testTriggerPath); err == nil {
-				_ = os.Remove(testTriggerPath)
-				log.Printf("[TEST TRIGGER] Found %s, sending latest SMS...", testTriggerPath)
-				var testRecord smsRecord
-				q := "SELECT _id, address, body FROM sms ORDER BY _id DESC LIMIT 1"
-				if qErr := smsDB.QueryRowContext(ctx, q).Scan(&testRecord.ID, &testRecord.Address, &testRecord.Body); qErr == nil {
-					testRecord.Type = "sms"
-					testRecord.Time = time.Now()
-					_ = sender.SendSMS(ctx, testRecord)
+			if filepath.Clean(event.Name) == testTriggerPath && event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
+				if _, err := os.Stat(testTriggerPath); err == nil {
+					_ = os.Remove(testTriggerPath)
+					log.Printf("[TEST TRIGGER] Found %s, sending latest SMS...", testTriggerPath)
+					var testRecord smsRecord
+					var subID int64
+					smsCols := tableColumns(ctx, smsDB, "sms")
+					q := fmt.Sprintf("SELECT _id, address, body, %s FROM sms ORDER BY _id DESC LIMIT 1", smsSubIDExpr(smsCols))
+					if qErr := smsDB.QueryRowContext(ctx, q).Scan(&testRecord.ID, &testRecord.Address, &testRecord.Body, &subID); qErr == nil {
+						testRecord.Type = "sms"
+						testRecord.SimInfo = resolveSIMInfo(subID, "")
+						testRecord.Time = time.Now()
+					} else {
+						testRecord = smsRecord{ID: 9999, Address: "TEST_BOT", Body: "测试短信通知", Type: "sms", Time: time.Now()}
+					}
+					if sErr := sender.SendSMS(ctx, testRecord); sErr != nil {
+						log.Printf("[TEST TRIGGER ERROR] Failed to send test SMS: %v", sErr)
+					} else {
+						log.Printf("[TEST TRIGGER SUCCESS] Test SMS _id=%d sent!", testRecord.ID)
+					}
 				}
 				continue
 			}
 
 			// 测试触发判断 (来电)
-			if _, err := os.Stat(testCallTriggerPath); err == nil {
-				_ = os.Remove(testCallTriggerPath)
-				log.Printf("[TEST TRIGGER] Found %s, sending simulated call...", testCallTriggerPath)
-				testCall := smsRecord{
-					ID:      8888,
-					Address: "13800138000",
-					Body:    "未接来电 (响铃 18 秒)",
-					Type:    "call",
-					Time:    time.Now(),
-				}
-				if callDB != nil {
-					var dateMs int64
-					var duration, ctype int
-					cq := "SELECT _id, number, date, duration, type FROM calls ORDER BY _id DESC LIMIT 1"
-					if cqErr := callDB.QueryRowContext(ctx, cq).Scan(&testCall.ID, &testCall.Address, &dateMs, &duration, &ctype); cqErr == nil {
-						testCall.Time = time.UnixMilli(dateMs)
-						testCall.Body = fmt.Sprintf("未接来电 (响铃 %d 秒)", duration)
+			if filepath.Clean(event.Name) == testCallTriggerPath && event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
+				if _, err := os.Stat(testCallTriggerPath); err == nil {
+					_ = os.Remove(testCallTriggerPath)
+					log.Printf("[TEST TRIGGER] Found %s, sending simulated call...", testCallTriggerPath)
+					testCall := smsRecord{
+						ID:      8888,
+						Address: "13800138000",
+						Body:    "未接来电 (响铃 18 秒)",
+						Type:    "call",
+						Time:    time.Now(),
+					}
+					if callDB != nil {
+						var dateMs int64
+						var duration, ctype int
+						cq := "SELECT _id, number, date, duration, type FROM calls ORDER BY _id DESC LIMIT 1"
+						if cqErr := callDB.QueryRowContext(ctx, cq).Scan(&testCall.ID, &testCall.Address, &dateMs, &duration, &ctype); cqErr == nil {
+							testCall.Time = time.UnixMilli(dateMs)
+							testCall.Body = fmt.Sprintf("未接来电 (响铃 %d 秒)", duration)
+						}
+					}
+					if sErr := sender.SendSMS(ctx, testCall); sErr != nil {
+						log.Printf("[TEST TRIGGER ERROR] Failed to send test Call: %v", sErr)
+					} else {
+						log.Printf("[TEST TRIGGER SUCCESS] Test Call _id=%d sent!", testCall.ID)
 					}
 				}
-				_ = sender.SendSMS(ctx, testCall)
 				continue
 			}
 
@@ -1294,7 +1657,28 @@ func loadConfig(configPath string) (config, string, error) {
 		CallDBPath:       get("CALL_DB_PATH", ""),
 		CallForwardTypes: get("CALL_FORWARD_TYPES", "3,5"),
 		LastCallPath:     lastCallPath,
+
+		// 防积压与 429 限流保护
+		StateFile: get("STATE_FILE", defaultStatePath),
 	}
+
+	maxAgeMin, err := strconv.Atoi(get("MAX_AGE_MINUTES", strconv.Itoa(defaultMaxAgeMinutes)))
+	if err != nil || maxAgeMin < 0 {
+		maxAgeMin = defaultMaxAgeMinutes
+	}
+	cfg.MaxAge = time.Duration(maxAgeMin) * time.Minute
+
+	batchThresh, err := strconv.Atoi(get("BATCH_THRESHOLD", strconv.Itoa(defaultBatchThreshold)))
+	if err != nil || batchThresh <= 0 {
+		batchThresh = defaultBatchThreshold
+	}
+	cfg.BatchThreshold = batchThresh
+
+	intervalMs, err := strconv.Atoi(get("SEND_INTERVAL_MS", strconv.Itoa(defaultSendIntervalMs)))
+	if err != nil || intervalMs < 0 {
+		intervalMs = defaultSendIntervalMs
+	}
+	cfg.SendInterval = time.Duration(intervalMs) * time.Millisecond
 
 	enableCallStr := get("ENABLE_CALL_FORWARD", "true")
 	cfg.EnableCallForward, _ = strconv.ParseBool(enableCallStr)
@@ -1386,115 +1770,215 @@ func loadOrInitializeLastCallID(ctx context.Context, db *sql.DB, path string) (i
 	return maxID, nil
 }
 
+type forwardOpts struct {
+	MaxAge         time.Duration
+	BatchThreshold int
+	SendInterval   time.Duration
+}
+
 func processNewMessages(ctx context.Context, db *sql.DB, sender Sender, lastMsgPath string, lastID int64) (int64, error) {
+	nextID, _, err := processNewMessagesWithOpts(ctx, db, sender, lastMsgPath, lastID, 0, forwardOpts{BatchThreshold: 0})
+	return nextID, err
+}
+
+func processNewMessagesWithOpts(ctx context.Context, db *sql.DB, sender Sender, lastMsgPath string, lastID int64, lastTs int64, opts forwardOpts) (int64, int64, error) {
 	var maxIDInDB int64
 	_ = db.QueryRowContext(ctx, "SELECT COALESCE(MAX(_id), 0) FROM sms").Scan(&maxIDInDB)
 
 	if lastID > maxIDInDB {
 		log.Printf("[WARN] Stored last_msg (%d) > current max_id in DB (%d). Adjusting to %d", lastID, maxIDInDB, maxIDInDB)
 		_ = writeLastID(lastMsgPath, maxIDInDB)
-		return maxIDInDB, nil
+		return maxIDInDB, lastTs, nil
 	}
 
-	query := "SELECT _id, type, address, body FROM sms WHERE _id > ? ORDER BY _id ASC"
+	smsCols := tableColumns(ctx, db, "sms")
+	query := fmt.Sprintf("SELECT _id, type, address, body, COALESCE(date, 0), %s FROM sms WHERE _id > ? ORDER BY _id ASC", smsSubIDExpr(smsCols))
 	rows, err := db.QueryContext(ctx, query, lastID)
 	if err != nil {
-		return lastID, fmt.Errorf("query sms records after _id=%d: %w", lastID, err)
+		return lastID, lastTs, fmt.Errorf("query sms records after _id=%d: %w", lastID, err)
 	}
 	defer rows.Close()
 
+	now := time.Now()
 	currentLastID := lastID
+	currentLastTs := lastTs
+	maxSeenID := lastID
+	maxSeenTs := lastTs
+	var pending []smsRecord
+	var pendingTs []int64
 
 	for rows.Next() {
 		var id int64
 		var msgType int
 		var address, body string
+		var dateMs int64
+		var subID int64
 
-		if err := rows.Scan(&id, &msgType, &address, &body); err != nil {
+		if err := rows.Scan(&id, &msgType, &address, &body, &dateMs, &subID); err != nil {
 			log.Printf("[WARN] Scan sms row error: %v", err)
 			continue
+		}
+		if id > maxSeenID {
+			maxSeenID = id
+		}
+		if dateMs > maxSeenTs {
+			maxSeenTs = dateMs
 		}
 
 		// msgType == 2 is user outgoing sent SMS
 		if msgType == 2 {
 			log.Printf("[SKIP] Skipping outgoing/sent SMS (_id=%d, type=2)", id)
-			currentLastID = id
-			_ = writeLastID(lastMsgPath, id)
+			if len(pending) == 0 {
+				currentLastID = id
+				if dateMs > currentLastTs {
+					currentLastTs = dateMs
+				}
+				_ = writeLastID(lastMsgPath, id)
+			}
 			continue
 		}
 
-		if isDuplicate(address, body) {
+		smsTime := now
+		if dateMs > 0 {
+			smsTime = time.UnixMilli(dateMs)
+		}
+
+		// 过期积压过滤（MAX_AGE_MINUTES）
+		if opts.MaxAge > 0 && dateMs > 0 && now.Sub(smsTime) > opts.MaxAge {
+			log.Printf("[EXPIRED] Skipping stale SMS _id=%d from %s (age=%s > %s)", id, address, now.Sub(smsTime).Round(time.Minute), opts.MaxAge)
+			if len(pending) == 0 {
+				currentLastID = id
+				if dateMs > currentLastTs {
+					currentLastTs = dateMs
+				}
+				_ = writeLastID(lastMsgPath, id)
+			}
+			continue
+		}
+
+		if hasSent(address, body) {
 			log.Printf("[DEDUP] Skipping already-sent identical message (_id=%d from %s)", id, address)
-			currentLastID = id
-			_ = writeLastID(lastMsgPath, id)
+			if len(pending) == 0 {
+				currentLastID = id
+				if dateMs > currentLastTs {
+					currentLastTs = dateMs
+				}
+				_ = writeLastID(lastMsgPath, id)
+			}
 			continue
 		}
 
-		record := smsRecord{
+		pending = append(pending, smsRecord{
 			ID:      id,
 			Address: address,
 			Body:    body,
 			Type:    "sms",
-			Time:    time.Now(),
-		}
-
-		log.Printf("[SENDING] Dispatching SMS _id=%d from %s to notification channels...", id, address)
-		if err := sender.SendSMS(ctx, record); err != nil {
-			log.Printf("[WARN] Failed to send SMS _id=%d: %v", id, err)
-			_ = writeLastID(lastMsgPath, id)
-			currentLastID = id
-			return currentLastID, fmt.Errorf("send sms _id=%d: %w", id, err)
-		}
-
-		_ = writeLastID(lastMsgPath, id)
-		currentLastID = id
-		log.Printf("[FORWARD SUCCESS] SMS _id=%d from %s forwarded successfully!", id, address)
+			SimInfo: resolveSIMInfo(subID, ""),
+			Time:    smsTime,
+		})
+		pendingTs = append(pendingTs, dateMs)
 	}
 	if err := rows.Err(); err != nil {
-		return currentLastID, fmt.Errorf("iterate sms records: %w", err)
+		return currentLastID, currentLastTs, fmt.Errorf("iterate sms records: %w", err)
 	}
 
-	return currentLastID, nil
+	if len(pending) == 0 {
+		if maxSeenID > currentLastID {
+			currentLastID = maxSeenID
+			if maxSeenTs > currentLastTs {
+				currentLastTs = maxSeenTs
+			}
+			_ = writeLastID(lastMsgPath, currentLastID)
+		}
+		return currentLastID, currentLastTs, nil
+	}
+
+	// 积压超过阈值时合并成 1 条摘要推送，彻底避免刷屏与 429
+	if opts.BatchThreshold > 0 && len(pending) > opts.BatchThreshold {
+		digest := buildBatchRecord("sms", pending)
+		log.Printf("[BATCH SENDING] Merging %d SMS records (_id=%d..%d) into 1 digest...", len(pending), pending[0].ID, pending[len(pending)-1].ID)
+		if err := sendWithRetry(ctx, sender, digest, 3); err != nil {
+			log.Printf("[ERROR] Failed to send SMS digest (cursor kept at %d): %v", currentLastID, err)
+			return currentLastID, currentLastTs, fmt.Errorf("send sms digest: %w", err)
+		}
+		for _, rec := range pending {
+			markSent(rec.Address, rec.Body)
+		}
+		currentLastID = maxSeenID
+		if maxSeenTs > currentLastTs {
+			currentLastTs = maxSeenTs
+		}
+		_ = writeLastID(lastMsgPath, currentLastID)
+		log.Printf("[FORWARD SUCCESS] SMS digest (%d items, up to _id=%d) forwarded!", len(pending), currentLastID)
+		return currentLastID, currentLastTs, nil
+	}
+
+	for i, record := range pending {
+		if i > 0 && opts.SendInterval > 0 {
+			select {
+			case <-ctx.Done():
+				return currentLastID, currentLastTs, ctx.Err()
+			case <-time.After(opts.SendInterval):
+			}
+		}
+		log.Printf("[SENDING] Dispatching SMS _id=%d from %s to notification channels...", record.ID, record.Address)
+		if err := sendWithRetry(ctx, sender, record, 3); err != nil {
+			log.Printf("[ERROR] Failed to send SMS _id=%d after retries (cursor kept at %d): %v", record.ID, currentLastID, err)
+			return currentLastID, currentLastTs, fmt.Errorf("send sms _id=%d: %w", record.ID, err)
+		}
+		markSent(record.Address, record.Body)
+		if pendingTs[i] > currentLastTs {
+			currentLastTs = pendingTs[i]
+		}
+		currentLastID = record.ID
+		_ = writeLastID(lastMsgPath, currentLastID)
+		log.Printf("[FORWARD SUCCESS] SMS _id=%d from %s forwarded successfully!", record.ID, record.Address)
+	}
+	if maxSeenID > currentLastID {
+		currentLastID = maxSeenID
+		if maxSeenTs > currentLastTs {
+			currentLastTs = maxSeenTs
+		}
+		_ = writeLastID(lastMsgPath, currentLastID)
+	}
+
+	return currentLastID, currentLastTs, nil
 }
 
 func processNewCalls(ctx context.Context, db *sql.DB, sender Sender, lastCallPath string, lastCallID int64, allowedTypes []int) (int64, error) {
+	nextID, _, err := processNewCallsWithOpts(ctx, db, sender, lastCallPath, lastCallID, 0, allowedTypes, forwardOpts{BatchThreshold: 0})
+	return nextID, err
+}
+
+func processNewCallsWithOpts(ctx context.Context, db *sql.DB, sender Sender, lastCallPath string, lastCallID int64, lastCallTs int64, allowedTypes []int, opts forwardOpts) (int64, int64, error) {
 	var maxIDInDB int64
 	_ = db.QueryRowContext(ctx, "SELECT COALESCE(MAX(_id), 0) FROM calls").Scan(&maxIDInDB)
 
 	if lastCallID > maxIDInDB {
 		log.Printf("[CALL WARN] Stored last_call (%d) > current max_id in DB (%d). Adjusting to %d", lastCallID, maxIDInDB, maxIDInDB)
 		_ = writeLastID(lastCallPath, maxIDInDB)
-		return maxIDInDB, nil
+		return maxIDInDB, lastCallTs, nil
 	}
 
-	// 动态检测 calls 表字段是否存在 name 字段
-	hasNameCol := false
-	rowsCol, err := db.QueryContext(ctx, "PRAGMA table_info(calls)")
-	if err == nil {
-		for rowsCol.Next() {
-			var cid int
-			var cname, ctype string
-			var notnull, pk int
-			var dflt sql.NullString
-			if err := rowsCol.Scan(&cid, &cname, &ctype, &notnull, &dflt, &pk); err == nil {
-				if cname == "name" {
-					hasNameCol = true
-					break
-				}
-			}
-		}
-		rowsCol.Close()
-	}
-
+	// 动态检测 calls 表可选字段（name / subscription_id / phone_account_address）
+	callCols := tableColumns(ctx, db, "calls")
 	nameSelect := "'' AS name"
-	if hasNameCol {
+	if callCols["name"] {
 		nameSelect = "COALESCE(name, '') AS name"
 	}
+	subSelect := "-1 AS sub_id"
+	if callCols["subscription_id"] {
+		subSelect = "COALESCE(CAST(subscription_id AS INTEGER), -1) AS sub_id"
+	}
+	acctSelect := "'' AS acct_addr"
+	if callCols["phone_account_address"] {
+		acctSelect = "COALESCE(phone_account_address, '') AS acct_addr"
+	}
 
-	query := fmt.Sprintf("SELECT _id, number, date, duration, type, %s FROM calls WHERE _id > ? ORDER BY _id ASC", nameSelect)
+	query := fmt.Sprintf("SELECT _id, number, date, duration, type, %s, %s, %s FROM calls WHERE _id > ? ORDER BY _id ASC", nameSelect, subSelect, acctSelect)
 	rows, err := db.QueryContext(ctx, query, lastCallID)
 	if err != nil {
-		return lastCallID, fmt.Errorf("query calls after _id=%d: %w", lastCallID, err)
+		return lastCallID, lastCallTs, fmt.Errorf("query calls after _id=%d: %w", lastCallID, err)
 	}
 	defer rows.Close()
 
@@ -1503,7 +1987,14 @@ func processNewCalls(ctx context.Context, db *sql.DB, sender Sender, lastCallPat
 		typeMap[t] = true
 	}
 
+	now := time.Now()
 	currentLastID := lastCallID
+	currentLastTs := lastCallTs
+	maxSeenID := lastCallID
+	maxSeenTs := lastCallTs
+	var pending []smsRecord
+	var pendingKeys []string
+	var pendingTs []int64
 
 	for rows.Next() {
 		var id int64
@@ -1512,21 +2003,46 @@ func processNewCalls(ctx context.Context, db *sql.DB, sender Sender, lastCallPat
 		var duration int
 		var callType int
 		var callerName string
+		var subID int64
+		var acctAddr string
 
-		if err := rows.Scan(&id, &number, &dateMs, &duration, &callType, &callerName); err != nil {
+		if err := rows.Scan(&id, &number, &dateMs, &duration, &callType, &callerName, &subID, &acctAddr); err != nil {
 			log.Printf("[CALL WARN] Scan call row error: %v", err)
 			continue
 		}
+		if id > maxSeenID {
+			maxSeenID = id
+		}
+		if dateMs > maxSeenTs {
+			maxSeenTs = dateMs
+		}
 
 		if !typeMap[callType] {
-			currentLastID = id
-			_ = writeLastID(lastCallPath, id)
+			if len(pending) == 0 {
+				currentLastID = id
+				if dateMs > currentLastTs {
+					currentLastTs = dateMs
+				}
+				_ = writeLastID(lastCallPath, id)
+			}
 			continue
 		}
 
 		callTime := time.UnixMilli(dateMs)
 		if dateMs <= 0 {
-			callTime = time.Now()
+			callTime = now
+		}
+
+		if opts.MaxAge > 0 && dateMs > 0 && now.Sub(callTime) > opts.MaxAge {
+			log.Printf("[CALL EXPIRED] Skipping stale call _id=%d from %s (age=%s > %s)", id, number, now.Sub(callTime).Round(time.Minute), opts.MaxAge)
+			if len(pending) == 0 {
+				currentLastID = id
+				if dateMs > currentLastTs {
+					currentLastTs = dateMs
+				}
+				_ = writeLastID(lastCallPath, id)
+			}
+			continue
 		}
 
 		callerIdentity := number
@@ -1552,39 +2068,94 @@ func processNewCalls(ctx context.Context, db *sql.DB, sender Sender, lastCallPat
 			detail = fmt.Sprintf("电话来电 (代码 %d)", callType)
 		}
 
-		if isDuplicate(callerIdentity, detail+"::"+strconv.FormatInt(dateMs, 10)) {
+		dedupKey := detail + "::" + strconv.FormatInt(dateMs, 10)
+		if hasSent(callerIdentity, dedupKey) {
 			log.Printf("[CALL DEDUP] Skipping duplicate call (_id=%d from %s)", id, callerIdentity)
-			currentLastID = id
-			_ = writeLastID(lastCallPath, id)
+			if len(pending) == 0 {
+				currentLastID = id
+				if dateMs > currentLastTs {
+					currentLastTs = dateMs
+				}
+				_ = writeLastID(lastCallPath, id)
+			}
 			continue
 		}
 
-		record := smsRecord{
+		pending = append(pending, smsRecord{
 			ID:      id,
 			Address: callerIdentity,
 			Body:    detail,
 			Type:    "call",
+			SimInfo: resolveSIMInfo(subID, acctAddr),
 			Time:    callTime,
-		}
-
-		log.Printf("[CALL SENDING] Dispatching call notification _id=%d from %s...", id, callerIdentity)
-		if err := sender.SendSMS(ctx, record); err != nil {
-			log.Printf("[CALL WARN] Failed to send call notification _id=%d: %v", id, err)
-			_ = writeLastID(lastCallPath, id)
-			currentLastID = id
-			return currentLastID, fmt.Errorf("send call notification _id=%d: %w", id, err)
-		}
-
-		_ = writeLastID(lastCallPath, id)
-		currentLastID = id
-		log.Printf("[CALL FORWARD SUCCESS] Call notification _id=%d from %s forwarded successfully!", id, callerIdentity)
+		})
+		pendingKeys = append(pendingKeys, dedupKey)
+		pendingTs = append(pendingTs, dateMs)
 	}
-
 	if err := rows.Err(); err != nil {
-		return currentLastID, fmt.Errorf("iterate call records: %w", err)
+		return currentLastID, currentLastTs, fmt.Errorf("iterate call records: %w", err)
 	}
 
-	return currentLastID, nil
+	if len(pending) == 0 {
+		if maxSeenID > currentLastID {
+			currentLastID = maxSeenID
+			if maxSeenTs > currentLastTs {
+				currentLastTs = maxSeenTs
+			}
+			_ = writeLastID(lastCallPath, currentLastID)
+		}
+		return currentLastID, currentLastTs, nil
+	}
+
+	if opts.BatchThreshold > 0 && len(pending) > opts.BatchThreshold {
+		digest := buildBatchRecord("call", pending)
+		log.Printf("[CALL BATCH SENDING] Merging %d call records (_id=%d..%d) into 1 digest...", len(pending), pending[0].ID, pending[len(pending)-1].ID)
+		if err := sendWithRetry(ctx, sender, digest, 3); err != nil {
+			log.Printf("[CALL ERROR] Failed to send call digest (cursor kept at %d): %v", currentLastID, err)
+			return currentLastID, currentLastTs, fmt.Errorf("send call digest: %w", err)
+		}
+		for i, rec := range pending {
+			markSent(rec.Address, pendingKeys[i])
+		}
+		currentLastID = maxSeenID
+		if maxSeenTs > currentLastTs {
+			currentLastTs = maxSeenTs
+		}
+		_ = writeLastID(lastCallPath, currentLastID)
+		log.Printf("[CALL FORWARD SUCCESS] Call digest (%d items, up to _id=%d) forwarded!", len(pending), currentLastID)
+		return currentLastID, currentLastTs, nil
+	}
+
+	for i, record := range pending {
+		if i > 0 && opts.SendInterval > 0 {
+			select {
+			case <-ctx.Done():
+				return currentLastID, currentLastTs, ctx.Err()
+			case <-time.After(opts.SendInterval):
+			}
+		}
+		log.Printf("[CALL SENDING] Dispatching call notification _id=%d from %s...", record.ID, record.Address)
+		if err := sendWithRetry(ctx, sender, record, 3); err != nil {
+			log.Printf("[CALL ERROR] Failed to send call notification _id=%d after retries (cursor kept at %d): %v", record.ID, currentLastID, err)
+			return currentLastID, currentLastTs, fmt.Errorf("send call notification _id=%d: %w", record.ID, err)
+		}
+		markSent(record.Address, pendingKeys[i])
+		if pendingTs[i] > currentLastTs {
+			currentLastTs = pendingTs[i]
+		}
+		currentLastID = record.ID
+		_ = writeLastID(lastCallPath, currentLastID)
+		log.Printf("[CALL FORWARD SUCCESS] Call notification _id=%d from %s forwarded successfully!", record.ID, record.Address)
+	}
+	if maxSeenID > currentLastID {
+		currentLastID = maxSeenID
+		if maxSeenTs > currentLastTs {
+			currentLastTs = maxSeenTs
+		}
+		_ = writeLastID(lastCallPath, currentLastID)
+	}
+
+	return currentLastID, currentLastTs, nil
 }
 
 func writeLastID(path string, id int64) error {

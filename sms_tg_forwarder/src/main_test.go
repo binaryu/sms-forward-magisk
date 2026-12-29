@@ -397,6 +397,184 @@ func TestProcessNewCalls(t *testing.T) {
 	}
 }
 
+type flakySender struct {
+	failTimes int
+	attempts  int
+	sent      []smsRecord
+}
+
+func (f *flakySender) SendSMS(ctx context.Context, record smsRecord) error {
+	f.attempts++
+	if f.attempts <= f.failTimes {
+		return context.DeadlineExceeded
+	}
+	f.sent = append(f.sent, record)
+	return nil
+}
+
+func TestProcessNewMessagesRetryAndCursor(t *testing.T) {
+	sentHashes = make(map[string]bool)
+	sentQueue = nil
+
+	tmpDir, err := os.MkdirTemp("", "sms_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	dbPath := filepath.Join(tmpDir, "mmssms.db")
+	lastMsgPath := filepath.Join(tmpDir, "last_msg.txt")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE sms (_id INTEGER PRIMARY KEY AUTOINCREMENT, type INTEGER, address TEXT, body TEXT, date INTEGER);`); err != nil {
+		t.Fatal(err)
+	}
+	wantTs := int64(1797660384000)
+	if _, err := db.Exec(`INSERT INTO sms (type, address, body, date) VALUES (1, '10086', 'hello retry', ?);`, wantTs); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. All 3 attempts fail -> cursor must stay at 0 and dedup must NOT be poisoned
+	failAll := &flakySender{failTimes: 5}
+	nextID, err := processNewMessages(context.Background(), db, failAll, lastMsgPath, 0)
+	if err == nil {
+		t.Fatal("expected error when all retries fail")
+	}
+	if nextID != 0 {
+		t.Fatalf("expected cursor to remain 0 on failure, got %d", nextID)
+	}
+	if hasSent("10086", "hello retry") {
+		t.Fatal("failed message must not be marked as sent")
+	}
+
+	// 2. Subsequent healthy run -> delivers message with real timestamp and advances cursor
+	okSender := &flakySender{failTimes: 0}
+	nextID, err = processNewMessages(context.Background(), db, okSender, lastMsgPath, 0)
+	if err != nil {
+		t.Fatalf("unexpected error on healthy retry: %v", err)
+	}
+	if nextID != 1 || len(okSender.sent) != 1 {
+		t.Fatalf("expected nextID=1 and 1 sent, got nextID=%d sent=%d", nextID, len(okSender.sent))
+	}
+	if okSender.sent[0].Time.UnixMilli() != wantTs {
+		t.Fatalf("expected sms timestamp %d, got %d", wantTs, okSender.sent[0].Time.UnixMilli())
+	}
+}
+
+func TestProcessNewMessagesMaxAgeAndBatching(t *testing.T) {
+	sentHashes = make(map[string]bool)
+	sentQueue = nil
+
+	tmpDir, err := os.MkdirTemp("", "sms_batch_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	dbPath := filepath.Join(tmpDir, "mmssms.db")
+	lastMsgPath := filepath.Join(tmpDir, "last_msg.txt")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE sms (_id INTEGER PRIMARY KEY AUTOINCREMENT, type INTEGER, address TEXT, body TEXT, date INTEGER);`); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	staleMs := now.Add(-2 * time.Hour).UnixMilli()
+	freshMs := now.Add(-1 * time.Minute).UnixMilli()
+
+	// 1 stale + 4 fresh SMS
+	_, _ = db.Exec(`INSERT INTO sms (type, address, body, date) VALUES (1, '10000', 'stale old code', ?);`, staleMs)
+	for i := 1; i <= 4; i++ {
+		_, _ = db.Exec(`INSERT INTO sms (type, address, body, date) VALUES (1, '10086', ?, ?);`, "fresh msg "+string(rune('0'+i)), freshMs+int64(i*1000))
+	}
+
+	rec := &recordingSender{}
+	nextID, maxTs, err := processNewMessagesWithOpts(context.Background(), db, rec, lastMsgPath, 0, 0, forwardOpts{
+		MaxAge:         30 * time.Minute,
+		BatchThreshold: 3,
+		SendInterval:   0,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if nextID != 5 {
+		t.Fatalf("expected nextID=5, got %d", nextID)
+	}
+	if maxTs == 0 {
+		t.Fatal("expected maxTs > 0")
+	}
+	if len(rec.sent) != 1 {
+		t.Fatalf("expected 4 fresh SMS merged into 1 digest (stale skipped), got %d sends", len(rec.sent))
+	}
+	if strings.Contains(rec.sent[0].Body, "stale old code") {
+		t.Fatalf("stale message should have been skipped, got: %s", rec.sent[0].Body)
+	}
+	if !strings.Contains(rec.sent[0].Body, "共 4 条新短信") {
+		t.Fatalf("expected digest header for 4 SMS, got: %s", rec.sent[0].Body)
+	}
+}
+
+func TestParseHTTPStatusError429(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte("slow down"))
+	}))
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	parsed := parseHTTPStatusError("test", resp)
+	ra, ok := parsed.(*retryAfterError)
+	if !ok {
+		t.Fatalf("expected *retryAfterError, got %T", parsed)
+	}
+	if ra.Delay != 7*time.Second {
+		t.Fatalf("expected 7s delay, got %s", ra.Delay)
+	}
+}
+
+func TestStateRoundTrip(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	want := forwarderState{SMSID: 608, SMSTs: 1797660384059, CallID: 172, CallTs: 1798450796000}
+	if err := saveState(p, want); err != nil {
+		t.Fatal(err)
+	}
+	got := loadState(p)
+	if got != want {
+		t.Fatalf("expected %+v, got %+v", want, got)
+	}
+}
+
+func TestFormatSIMLabel(t *testing.T) {
+	if got := formatSIMLabel(0, "+8615374773057", "中国电信", "中国电信"); got != "卡1 (15374773057)" {
+		t.Fatalf("unexpected SIM1 label: %s", got)
+	}
+	if got := formatSIMLabel(1, "", "中国联通", "中国联通"); got != "卡2 (中国联通)" {
+		t.Fatalf("unexpected SIM2 label: %s", got)
+	}
+	if got := formatSIMLabel(-1, "+447934229026", "giffgaff", ""); got != "+447934229026" {
+		t.Fatalf("unexpected fallback label: %s", got)
+	}
+	if expr := smsSubIDExpr(map[string]bool{"sub_id": true}); expr != "COALESCE(sub_id, -1)" {
+		t.Fatalf("unexpected expr: %s", expr)
+	}
+}
+
 func TestLoadConfigValidation(t *testing.T) {
 	os.Clearenv()
 

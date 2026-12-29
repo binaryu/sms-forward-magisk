@@ -1,6 +1,6 @@
 id=sms_tg_forwarder
 name=SMS & Call Forwarder
-version=1.5.0
-versionCode=6
+version=1.5.1
+versionCode=7
 author=Shaun Gao & binaryu
-description=Forward Android SMS and missed calls with zero-idle inotify.
+description=Forward Android SMS and missed calls with zero-idle inotify, anti-burst batching, and 429 backoff.
